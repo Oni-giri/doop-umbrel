@@ -1,5 +1,15 @@
 name: Publish Doop image
 
+# Builds upstream kgoedecke/doop's production Dockerfile and publishes
+# ghcr.io/oni-giri/doop-umbrel:<upstream-version> for linux/amd64 and
+# linux/arm64 (native runners, no QEMU).
+#
+# Nightly it picks the newest upstream vX.Y.Z tag and builds it only if that
+# image tag is missing or not yet multi-arch, so a published tag never changes
+# digest under the app store. The store's nightly updater
+# (Oni-giri/yakitoris-app-store, .github/scripts/update-apps.mjs) then pins the
+# new digest and ships it.
+
 on:
   push:
     tags:
@@ -9,65 +19,156 @@ on:
   workflow_dispatch:
     inputs:
       upstream_ref:
-        description: Upstream Doop tag or commit
+        description: Upstream Doop tag or commit (default newest vX.Y.Z tag)
         required: false
         default: ""
         type: string
       image_tag:
-        description: Image tag to publish
+        description: Image tag to publish (default upstream version)
         required: false
         default: ""
         type: string
+      force:
+        description: Rebuild even if the tag is already published for both architectures
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/oni-giri/doop-umbrel
 
 jobs:
-  build:
+  resolve:
     runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.release.outputs.ref }}
+      tag: ${{ steps.release.outputs.tag }}
+      build: ${{ steps.published.outputs.build }}
     steps:
-      - name: Check out packaging
-        uses: actions/checkout@v4
-      - name: Resolve upstream server release
+      - name: Resolve upstream release
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+          INPUT_TAG: ${{ inputs.image_tag }}
         run: |
-          set -eu
-          ref="${{ inputs.upstream_ref }}"
-          tag="${{ inputs.image_tag }}"
+          set -euo pipefail
+          ref="${INPUT_REF:-}"
+          tag="${INPUT_TAG:-}"
+          if [ -z "$ref" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then ref="${GITHUB_REF_NAME}"; fi
           if [ -z "$ref" ]; then
             ref="$(gh api repos/kgoedecke/doop/tags --paginate --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
           fi
           if [ -z "$tag" ]; then tag="${ref#v}"; fi
           printf 'ref=%s\ntag=%s\n' "$ref" "$tag" >> "$GITHUB_OUTPUT"
+          echo "Upstream ${ref} -> ${IMAGE}:${tag}"
+
+      - name: Skip tags already published for both architectures
+        id: published
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          repo="${IMAGE#ghcr.io/}"
+          token="$(curl -fsS "https://ghcr.io/token?scope=repository:${repo}:pull" | jq -r .token)"
+          platforms="$(curl -sS -H "Authorization: Bearer ${token}" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+            "https://ghcr.io/v2/${repo}/manifests/${TAG}" \
+            | jq -r '[.manifests[]?.platform | "\(.os)/\(.architecture)"] | join(" ")' || true)"
+          echo "Published platforms for ${TAG}: ${platforms:-none}"
+          if [ "${FORCE:-false}" != "true" ] && [[ " ${platforms} " == *" linux/amd64 "* ]] && [[ " ${platforms} " == *" linux/arm64 "* ]]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "${IMAGE}:${TAG} is already published for amd64 and arm64; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux/amd64
+            slug: amd64
+          - runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            slug: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
       - name: Check out upstream release
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: kgoedecke/doop
-          ref: ${{ steps.release.outputs.ref }}
-          path: upstream
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
+          ref: ${{ needs.resolve.outputs.ref }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Set image metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/oni-giri/doop-umbrel
-          tags: |
-            type=raw,value=${{ steps.release.outputs.tag }}
-      - name: Build and push
+      - name: Build and push by digest
+        id: push
         uses: docker/build-push-action@v6
         with:
-          context: upstream
-          file: upstream/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          # A plain image manifest per arch: attestation manifests confuse
+          # older Docker clients (umbrelOS pulls with docker-modem).
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.resolve.outputs.tag }}
+      - run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.push.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.slug }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  image:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the multi-arch tag
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "${IMAGE}:${TAG}" $(printf "${IMAGE}@sha256:%s " $(ls /tmp/digests))
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"
+          echo "Published ${IMAGE}:${TAG} (linux/amd64, linux/arm64)." >> "$GITHUB_STEP_SUMMARY"
