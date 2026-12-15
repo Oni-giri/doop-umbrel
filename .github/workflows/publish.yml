@@ -1,5 +1,14 @@
 name: Publish Doop image
 
+# Builds upstream doop-design/doop's production Dockerfile and publishes
+# ghcr.io/oni-giri/doop-umbrel:<upstream-version> for linux/amd64.
+#
+# Nightly it picks the newest upstream vX.Y.Z tag and builds it only if that
+# image tag does not exist yet, so a published tag never changes digest under
+# the app store. The store's nightly updater
+# (Oni-giri/yakitoris-app-store, .github/scripts/update-apps.mjs) then pins the
+# new digest and ships it.
+
 on:
   push:
     tags:
@@ -9,65 +18,116 @@ on:
   workflow_dispatch:
     inputs:
       upstream_ref:
-        description: Upstream Doop tag or commit
+        description: Upstream Doop tag or commit (default newest vX.Y.Z tag)
         required: false
         default: ""
         type: string
       image_tag:
-        description: Image tag to publish
+        description: Image tag to publish (default upstream version)
         required: false
         default: ""
         type: string
+      force:
+        description: Rebuild and overwrite the tag even if it is already published
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/oni-giri/doop-umbrel
+  UPSTREAM: doop-design/doop
 
 jobs:
-  build:
+  publish:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - name: Check out packaging
-        uses: actions/checkout@v4
-      - name: Resolve upstream server release
+      - name: Resolve upstream release
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+          INPUT_TAG: ${{ inputs.image_tag }}
         run: |
-          set -eu
-          ref="${{ inputs.upstream_ref }}"
-          tag="${{ inputs.image_tag }}"
+          set -euo pipefail
+          ref="${INPUT_REF:-}"
+          tag="${INPUT_TAG:-}"
+          if [ -z "$ref" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then ref="${GITHUB_REF_NAME}"; fi
           if [ -z "$ref" ]; then
-            ref="$(gh api repos/kgoedecke/doop/tags --paginate --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+            ref="$(gh api "repos/${UPSTREAM}/tags" --paginate --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
           fi
+          if [ -z "$ref" ]; then echo "No upstream release tag found" >&2; exit 1; fi
           if [ -z "$tag" ]; then tag="${ref#v}"; fi
           printf 'ref=%s\ntag=%s\n' "$ref" "$tag" >> "$GITHUB_OUTPUT"
+          echo "Upstream ${ref} -> ${IMAGE}:${tag}"
+
+      - name: Skip tags that are already published
+        id: published
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          repo="${IMAGE#ghcr.io/}"
+          token="$(curl -fsS "https://ghcr.io/token?scope=repository:${repo}:pull" | jq -r .token)"
+          # Only a 404 means "not published". Any other failure stops the run
+          # rather than risk rebuilding (and re-digesting) a published tag.
+          status="$(curl -sS -o /dev/null -w '%{http_code}' -I \
+            -H "Authorization: Bearer ${token}" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://ghcr.io/v2/${repo}/manifests/${TAG}")"
+          echo "GHCR manifest ${TAG}: HTTP ${status}"
+          case "$status" in
+            200)
+              if [ "${FORCE:-false}" = "true" ]; then
+                echo "build=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "build=false" >> "$GITHUB_OUTPUT"
+                echo "${IMAGE}:${TAG} is already published; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+              fi ;;
+            404) echo "build=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unexpected HTTP ${status} from GHCR" >&2; exit 1 ;;
+          esac
+
       - name: Check out upstream release
-        uses: actions/checkout@v4
+        if: steps.published.outputs.build == 'true'
+        uses: actions/checkout@v5
         with:
-          repository: kgoedecke/doop
+          repository: ${{ env.UPSTREAM }}
           ref: ${{ steps.release.outputs.ref }}
-          path: upstream
-      - name: Set up Docker Buildx
+      - if: steps.published.outputs.build == 'true'
         uses: docker/setup-buildx-action@v3
-      - name: Log in to GHCR
+      - if: steps.published.outputs.build == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Set image metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/oni-giri/doop-umbrel
-          tags: |
-            type=raw,value=${{ steps.release.outputs.tag }}
       - name: Build and push
+        if: steps.published.outputs.build == 'true'
         uses: docker/build-push-action@v6
         with:
-          context: upstream
-          file: upstream/Dockerfile
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ env.IMAGE }}:${{ steps.release.outputs.tag }}
+          # A plain image manifest: attestation manifests confuse older Docker
+          # clients (umbrelOS pulls with docker-modem).
+          provenance: false
+          sbom: false
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.release.outputs.tag }}
+      - name: Summary
+        if: steps.published.outputs.build == 'true'
+        run: echo "Published ${IMAGE}:${{ steps.release.outputs.tag }} (linux/amd64)." >> "$GITHUB_STEP_SUMMARY"
